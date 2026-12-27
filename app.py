@@ -28,6 +28,16 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 HF_DATASET_REPO = os.environ.get("HF_DATASET_REPO", "Damien-G/vigilance-db").strip()
+HF_PDF_REPO = os.environ.get("HF_PDF_REPO", "Damien-G/vigilance-v6-pdf").strip()
+HF_ZIP_REPO = os.environ.get("HF_ZIP_REPO", "Damien-G/vigilance-hist-zip").strip()
+CACHE_DIR = DATA_DIR / "cache_cartes"
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+MAX_CACHE_BYTES = int(os.environ.get("MAX_CACHE_MB", "150")) * 1024 * 1024
+_CACHE_LOCK = threading.Lock()
+_PDF_INDEX = []       # Liste triée des chemins relatifs 'YYYY/MM/fichier.pdf'
+_PDF_BY_DAY = {}      # 'YYYYMMDD' -> [rel_path, ...]
+_PDF_BY_NAME = {}     # 'fichier.pdf' -> rel_path
+_ZIP_INDEX = {}       # 'vigilance_yyyy_mm_dd.zip' -> rel_path
 
 DB_PATH = DATA_DIR / "vigilance_v6.db"
 DB_HIST_PATH = DATA_DIR / "vigilance_2001_2022.db"
@@ -56,6 +66,102 @@ def download_db_if_missing(filename: str, dest: Path):
             out.write(chunk)
     tmp.replace(dest)
     print(f"[OK] {filename} téléchargé ({dest.stat().st_size / (1024*1024):.1f} Mo)", flush=True)
+
+def _prune_cache_if_needed():
+    try:
+        files = [p for p in CACHE_DIR.rglob("*") if p.is_file()]
+        total = sum(p.stat().st_size for p in files)
+        if total <= MAX_CACHE_BYTES:
+            return
+        files.sort(key=lambda p: p.stat().st_mtime)
+        for p in files:
+            if total <= int(MAX_CACHE_BYTES * 0.75):
+                break
+            sz = p.stat().st_size
+            try:
+                p.unlink()
+                total -= sz
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def fetch_hf_cached(repo_id: str, rel_path: str, prefix: str) -> Path | None:
+    if not repo_id or not rel_path:
+        return None
+    rel_clean = rel_path.lstrip("/")
+    dest = CACHE_DIR / prefix / rel_clean
+    if dest.exists() and dest.stat().st_size > 0:
+        try:
+            os.utime(dest, None)
+        except Exception:
+            pass
+        return dest
+    url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{urllib.parse.quote(rel_clean, safe='/')}"
+    with _CACHE_LOCK:
+        if dest.exists() and dest.stat().st_size > 0:
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "VigilanceWeb/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp, open(tmp, "wb") as out:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            tmp.replace(dest)
+            _prune_cache_if_needed()
+            return dest
+        except Exception:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+            return None
+
+
+def load_remote_indexes():
+    global _PDF_INDEX, _PDF_BY_DAY, _PDF_BY_NAME, _ZIP_INDEX
+    # Index PDF V6
+    if HF_PDF_REPO:
+        p = fetch_hf_cached(HF_PDF_REPO, "pdf_index.json", "idx")
+        if p and p.exists():
+            try:
+                _PDF_INDEX = json.loads(p.read_text(encoding="utf-8"))
+                _PDF_BY_DAY = {}
+                _PDF_BY_NAME = {}
+                for rel in _PDF_INDEX:
+                    name = rel.rsplit("/", 1)[-1]
+                    _PDF_BY_NAME[name] = rel
+                    if len(name) >= 8 and name[:8].isdigit():
+                        _PDF_BY_DAY.setdefault(name[:8], []).append(rel)
+                print(f"[OK] Index PDF distant chargé ({len(_PDF_INDEX)} fichiers)", flush=True)
+            except Exception as e:
+                print(f"[AVERTISSEMENT] Index PDF illisible : {e}", flush=True)
+        # Masque optionnel pour les zooms onglet 6
+        if not MASQUE_PATH.exists():
+            m = fetch_hf_cached(HF_PDF_REPO, "masque_departements_v6.npz", "idx")
+            if m and m.exists():
+                META_DIR.mkdir(parents=True, exist_ok=True)
+                try:
+                    MASQUE_PATH.write_bytes(m.read_bytes())
+                    print("[OK] masque_departements_v6.npz récupéré.", flush=True)
+                except Exception:
+                    pass
+    # Index ZIP GIF 2001-2022
+    if HF_ZIP_REPO:
+        z = fetch_hf_cached(HF_ZIP_REPO, "zip_index.json", "idx")
+        if z and z.exists():
+            try:
+                _ZIP_INDEX = json.loads(z.read_text(encoding="utf-8"))
+                print(f"[OK] Index ZIP distant chargé ({len(_ZIP_INDEX)} archives)", flush=True)
+            except Exception as e:
+                print(f"[AVERTISSEMENT] Index ZIP illisible : {e}", flush=True)
+
 
 # Paramètres de grille PDF identiques à 05_analyser_infra.py
 PDF_SCALE = 3.0
@@ -227,13 +333,19 @@ def get_db_hist():
 
 def read_hist_gif_bytes(zip_name: str, gif_name: str):
     global _HIST_ZIP_CACHE
-    if not zip_name or not gif_name or not ZIP_HIST_DIR.exists():
+    if not zip_name or not gif_name:
         return None
-    if _HIST_ZIP_CACHE is None:
-        _HIST_ZIP_CACHE = {}
-        for zp in ZIP_HIST_DIR.rglob("*.zip"):
-            _HIST_ZIP_CACHE[zp.name.lower()] = zp
-    zp = _HIST_ZIP_CACHE.get(zip_name.lower())
+    zp = None
+    if ZIP_HIST_DIR.exists():
+        if _HIST_ZIP_CACHE is None:
+            _HIST_ZIP_CACHE = {}
+            for p in ZIP_HIST_DIR.rglob("*.zip"):
+                _HIST_ZIP_CACHE[p.name.lower()] = p
+        zp = _HIST_ZIP_CACHE.get(zip_name.lower())
+    if (not zp or not zp.exists()) and _ZIP_INDEX:
+        rel = _ZIP_INDEX.get(zip_name.lower())
+        if rel:
+            zp = fetch_hf_cached(HF_ZIP_REPO, rel, "zip")
     if not zp or not zp.exists():
         return None
     target_low = gif_name.replace("\\", "/").lower()
@@ -261,19 +373,51 @@ def get_dep_masks():
 
 
 def find_pdf_path_by_name(pdf_name: str):
-    if not pdf_name or not PDF_DIR.exists():
+    if not pdf_name:
         return None, None
-    # Format attendu : YYYYMMDD_HHMMSS_...pdf
-    if len(pdf_name) >= 6 and pdf_name[:6].isdigit():
+    if PDF_DIR.exists() and len(pdf_name) >= 6 and pdf_name[:6].isdigit():
         annee, mois = pdf_name[:4], pdf_name[4:6]
         cand = (PDF_DIR / annee / mois / pdf_name).resolve()
         if cand.exists() and str(cand).startswith(str(PDF_DIR.resolve())):
             return cand, f"/pdf/{annee}/{mois}/{urllib.parse.quote(cand.name)}"
+    if pdf_name in _PDF_BY_NAME:
+        rel = _PDF_BY_NAME[pdf_name]
+        p = fetch_hf_cached(HF_PDF_REPO, rel, "pdf")
+        return p, f"/pdf/{urllib.parse.quote(rel, safe='/')}"
     return None, None
 
 
 def find_pdf_for_diffusion(fichier_carte: str, update_time: str):
     if not PDF_DIR.exists():
+        # Recherche dans l'index distant Hugging Face
+        if _PDF_BY_DAY:
+            if fichier_carte and len(fichier_carte) >= 15 and fichier_carte[8] == "_":
+                prefix = fichier_carte[:15]
+                day_key = prefix[:8]
+                for rel in _PDF_BY_DAY.get(day_key, []):
+                    name = rel.rsplit("/", 1)[-1]
+                    if name.startswith(prefix) and "CARTE_NATIONAL" in name:
+                        return name, f"/pdf/{urllib.parse.quote(rel, safe='/')}"
+            if update_time:
+                try:
+                    dt = datetime.fromisoformat(update_time.replace("Z", "+00:00"))
+                    day_key = dt.strftime("%Y%m%d")
+                    best_rel, best_diff = None, 999999
+                    for rel in _PDF_BY_DAY.get(day_key, []):
+                        name = rel.rsplit("/", 1)[-1]
+                        if "CARTE_NATIONAL" not in name:
+                            continue
+                        parts = name.split("_")
+                        if len(parts) >= 2 and len(parts[1]) == 6:
+                            dt_f = datetime.strptime(f"{parts[0]}{parts[1]}", "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+                            diff = abs((dt_f - dt).total_seconds())
+                            if diff < best_diff:
+                                best_diff = diff
+                                best_rel = rel
+                    if best_rel and best_diff <= 1800:
+                        return best_rel.rsplit("/", 1)[-1], f"/pdf/{urllib.parse.quote(best_rel, safe='/')}"
+                except Exception:
+                    pass
         return None, None
     if fichier_carte and len(fichier_carte) >= 15 and fichier_carte[8] == "_":
         prefix = fichier_carte[:15]
@@ -308,6 +452,16 @@ def find_pdf_for_diffusion(fichier_carte: str, update_time: str):
 
 def lister_pdfs_jour(date_str: str):
     if not PDF_DIR.exists():
+        if _PDF_BY_DAY:
+            day_key = date_str.replace("-", "")
+            res = []
+            for rel in sorted(_PDF_BY_DAY.get(day_key, [])):
+                name = rel.rsplit("/", 1)[-1]
+                parts = name.split("_")
+                hhmmss = parts[1] if len(parts) > 1 else ""
+                heure_tu = f"{hhmmss[0:2]}:{hhmmss[2:4]} TU" if len(hhmmss) == 6 else ""
+                res.append({"nom": name, "heure_tu": heure_tu, "url": f"/pdf/{urllib.parse.quote(rel, safe='/')}"})
+            return res
         return []
     annee, mois, jour = date_str.split("-")
     dossier = PDF_DIR / annee / mois
@@ -3562,7 +3716,11 @@ async function rechargerCarteDetail() {
   if (data.pdf_url) {
     pdfLink.href = data.pdf_url;
     pdfLink.style.display = "inline-block";
-    pdfBox.innerHTML = `<iframe class="pdf-frame" src="${data.pdf_url}#view=FitH"></iframe>`;
+    if (data.is_hist) {
+      pdfBox.innerHTML = `<div style="text-align:center;background:#fff;border:1px solid #cbd5e1;border-radius:3px;padding:8px"><img src="${data.pdf_url}" alt="Carte historique" style="max-width:100%;height:auto"></div>`;
+    } else {
+      pdfBox.innerHTML = `<iframe class="pdf-frame" src="${data.pdf_url}#view=FitH"></iframe>`;
+    }
   } else {
     pdfLink.style.display = "none";
     pdfBox.innerHTML = "<p style='color:#64748b'>Carte PDF non incluse sur l'hébergement web (bases SQLite 2001–2026 actives : chronogrammes, synthèses, bilans et bulletins consultables ci-dessus).</p>";
@@ -4729,12 +4887,19 @@ class VigilanceHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/pdf/"):
-            rel = urllib.parse.unquote(path[len("/pdf/"):])
-            pdf_path = (PDF_DIR / rel).resolve()
-            if pdf_path.exists() and str(pdf_path).startswith(str(PDF_DIR.resolve())):
+            rel = urllib.parse.unquote(path[len("/pdf/"):]).lstrip("/")
+            pdf_path = None
+            if PDF_DIR.exists():
+                cand = (PDF_DIR / rel).resolve()
+                if cand.exists() and str(cand).startswith(str(PDF_DIR.resolve())):
+                    pdf_path = cand
+            if not pdf_path and HF_PDF_REPO:
+                pdf_path = fetch_hf_cached(HF_PDF_REPO, rel, "pdf")
+            if pdf_path and pdf_path.exists():
                 body = pdf_path.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/pdf")
+                self.send_header("Cache-Control", "public, max-age=86400")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -4755,6 +4920,7 @@ def main():
     except Exception as e:
         print(f"[AVERTISSEMENT] vigilance_2001_2022.db non téléchargée : {e}")
 
+    load_remote_indexes()
     print("============================================================")
     print(f"  VIGILANCE APPLI DAMIEN (WEB) — Ecoute sur 0.0.0.0:{PORT}")
     print(f"  Dataset HF : {HF_DATASET_REPO}")
