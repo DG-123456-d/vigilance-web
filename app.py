@@ -184,7 +184,7 @@ _DEP_MASKS_CACHE = None
 _SAISON_CACHE = {}  # pdf_name -> {"J": set(phens_hors_periode), "J1": set(phens_hors_periode)}
 PHENOMENES_SAISONNIERS = ("6", "7", "8")
 
-COULEURS_NOMS = {0: "Hors validité", 1: "Vert", 2: "Jaune", 3: "Orange", 4: "Rouge"}
+COULEURS_NOMS = {-1: "Inconnu / non diffusé", 0: "Hors validité", 1: "Vert", 2: "Jaune", 3: "Orange", 4: "Rouge"}
 PHENOMENES = {
     "1": "Vent",
     "2": "Pluie-inondation",
@@ -981,7 +981,7 @@ def api_carte_detail(snapshot_id: str, phens_str: str, zone: str, deps_str: str)
             if not card:
                 return {"error": "Carte historique introuvable"}
             dj = card["date_jour"]
-            chrono_j = {pid: [1] * 24 for pid in phens_list}
+            chrono_j = {pid: [-1] * 24 for pid in phens_list}
             for r in hconn.execute("SELECT heure, dep, phen, color FROM horaire_alerte WHERE date_jour = ?", (dj,)).fetchall():
                 pid = HIST_TO_PHEN_ID.get(r["phen"])
                 if pid in chrono_j and match_territory(r["dep"], zone, custom_deps):
@@ -1356,7 +1356,7 @@ def api_jour_dep(date_str: str, dep: str, mode: str, exclure_crues: bool):
             par_phen = {}
             for r in hconn.execute(q, (date_str, dep)).fetchall():
                 pid = HIST_TO_PHEN_ID.get(r["phen"], r["phen"])
-                par_phen.setdefault(pid, [1] * 24)
+                par_phen.setdefault(pid, [-1] * 24)
                 h = int(r["heure"])
                 if 0 <= h < 24 and r["color"] > par_phen[pid][h]:
                     par_phen[pid][h] = r["color"]
@@ -2298,6 +2298,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   nav button:hover { color: var(--text); background: #f8fafc; }
   nav button.active { color: var(--primary); border-bottom-color: var(--primary); }
+  .subnav { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; background: #eef2f6; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); }
+  .subnav button { background: #ffffff; border: 1px solid #cbd5e1; padding: 6px 13px; border-radius: 3px; font-size: 12px; font-weight: 600; color: var(--muted); cursor: pointer; }
+  .subnav button:hover { color: var(--text); background: #f8fafc; }
+  .subnav button.active { background: var(--primary); color: #ffffff; border-color: var(--primary); }
   main { max-width: 1500px; margin: 16px auto; padding: 0 20px; }
   .tab { display: none; }
   .tab.active { display: block; }
@@ -2324,11 +2328,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   button.btn-sm { padding: 4px 10px; font-size: 11px; background: #475569; }
   /* Couleurs officielles de la Vigilance : Badges et Cellules */
   .badge { display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 11px; font-weight: 700; }
+  .b-1 { background: #f6efe2; color: #7c6a4d; border: 1px dashed #c8b89a; }
   .b0 { background: var(--v-gris); color: #475569; border: 1px solid #cbd5e1; }
   .b1 { background: var(--v-vert); color: #ffffff; border: 1px solid #258729; }
   .b2 { background: var(--v-jaune); color: #2b2400; border: 1px solid #d4cc00; }
   .b3 { background: var(--v-orange); color: #2b1a00; border: 1px solid #d99614; }
   .b4 { background: var(--v-rouge); color: #ffffff; border: 1px solid #990000; }
+  .cell-1 { background: #f6efe2; color: #7c6a4d; border: 1px dashed #d6c8ae; }
   .cell0 { background: var(--v-gris); color: #64748b; }
   .cell1 { background: var(--v-vert); color: #ffffff; }
   .cell2 { background: var(--v-jaune); color: #2b2400; font-weight: 700; }
@@ -2468,26 +2474,54 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </header>
 
 <nav>
-  <button class="active" onclick="showTab('tab-cal', this)">1. Calendrier &amp; Cartes</button>
-  <button onclick="showTab('tab-jour', this)">2. Journée agrégée</button>
-  <button onclick="showTab('tab-stats', this)">3. Bilans, Tableaux &amp; Graphiques</button>
-  <button onclick="showTab('tab-search', this)">4. Recherche Bulletins</button>
-  <button onclick="showTab('tab-evol', this)">5. Évolution des couleurs</button>
-  <button onclick="showTab('tab-infra', this)">6. Infra-départemental</button>
-  <button onclick="showTab('tab-pluri', this); chargerPluriannuel()">7. Records &amp; Pluriannuel</button>
+  <button class="active" id="nav-g1" onclick="showGroup('g1', this)">1. Explorer une date</button>
+  <button id="nav-g2" onclick="showGroup('g2', this)">2. Bilans &amp; Statistiques</button>
+  <button id="nav-g3" onclick="showGroup('g3', this)">3. Infra-départemental</button>
+  <button id="nav-g4" onclick="showGroup('g4', this)">4. Recherche Bulletins</button>
 </nav>
 
 <main>
   <div id="guide-box" class="guide-box">
-    <h4>Guide utilisateur rapide — Vigilance Appli Damien</h4>
+    <h4>Guide utilisateur — Vigilance Appli Damien (Archives 2001–2026)</h4>
+    <p style="margin:4px 0 8px 0; color:#334155">Cette application regroupe en continu les archives historiques de la Vigilance météorologique (2001–2022, cartes GIF et bulletins XML) et les archives Vigilance V6 (depuis le 28/11/2022, cartes PDF, chronogrammes horaires J/J+1 et infra-départemental).</p>
     <ul>
-      <li><strong>Onglet 1 — Calendrier &amp; Cartes :</strong> vue calendrier sur l'année civile entière (12 mois) aux couleurs officielles de la Vigilance, avec pastille <strong>i</strong> signalant les journées comportant de l'infra-départemental. Filtres multi-phénomènes et multi-territoires (Hexagone, DIR, ZDS, département ou groupe de départements). Cliquez sur un jour puis sur une carte pour afficher en premier le chronogramme 48h côte à côte (J | J+1, avec gris hors validité et vert actif), puis le commentaire carte nationale, la double carte PDF, les zooms infra-départementaux et tous les bulletins cliquables.</li>
-      <li><strong>Onglet 2 — Journée agrégée :</strong> synthèse journalière (avec calendrier sélecteur coloré), chronologie horaire par département et accès aux PDF.</li>
-      <li><strong>Onglet 3 — Bilans, Tableaux &amp; Graphiques :</strong> bilans sur période libre (sélecteurs de dates colorés), graphiques PNG, synthèses DIR/ZDS, classement et matrice exportables en CSV.</li>
-      <li><strong>Onglet 4 — Recherche Bulletins :</strong> recherche plein texte dans tous les bulletins nationaux, zonaux et départementaux.</li>
-      <li><strong>Onglet 5 — Évolution des couleurs :</strong> déroule toutes les cartes diffusées depuis la veille jusqu'à la cible choisie pour analyser l'anticipation et la continuité des couleurs (stabilité ou inversions).</li>
-      <li><strong>Onglet 6 — Infra-départemental :</strong> taux (%) à l'échelle carte, phénomène et département (zones libres dès le 01/09/2026, zones fixes Avalanches / Vagues-submersion dès le 28/11/2022), exports CSV et <strong>visualisation RETEX avec zoom sur chaque département</strong> pour chaque diffusion J et J+1.</li>
+      <li><strong>1. Explorer une date :</strong> tout ce qui part d'une journée précise, organisé en 3 vues :
+        <ul>
+          <li><em>Calendrier &amp; Cartes :</em> calendrier annuel (12 mois) aux couleurs officielles de la Vigilance, avec pastille <strong>i</strong> pour l'infra-départemental. Filtres par territoire (Hexagone, DIR, ZDS ou sélection libre de départements) et par phénomènes. En cliquant sur un jour puis sur une diffusion, vous accédez au chronogramme 48h (J | J+1), au commentaire carte nationale, à la carte PDF/GIF, aux zooms infra-départementaux et aux bulletins de suivi.</li>
+          <li><em>Synthèse d'une journée :</em> vue condensée de tous les départements touchés sur une date, avec chronologie horaire par département au clic et liste des cartes archivées.</li>
+          <li><em>Film d'une Vigilance :</em> (données depuis nov. 2022) déroule toutes les cartes diffusées depuis la veille jusqu'à une date/heure cible pour visualiser l'anticipation et les éventuels changements de couleur.</li>
+        </ul>
+      </li>
+      <li><strong>2. Bilans &amp; Statistiques :</strong> toutes les analyses chiffrées et graphiques, en 2 vues :
+        <ul>
+          <li><em>Période libre :</em> graphiques exportables en PNG (départements/jour, Top 15, camembert par phénomène), synthèses par DIR et par Zone de Défense (ZDS), classement des départements, matrice Jour × Département et exports CSV.</li>
+          <li><em>Pluriannuel &amp; Records (2001–2026) :</em> variabilité annuelle sur 25 ans, bilan cumulé par phénomène, classement des départements et records (premier/dernier Rouge, journée record, année record).</li>
+        </ul>
+      </li>
+      <li><strong>3. Infra-départemental :</strong> dédié à la Vigilance infra-départementale (zones libres depuis le 01/09/2026 ; zones fixes Avalanches et Vagues-submersion depuis le 28/11/2022), en 2 vues :
+        <ul>
+          <li><em>Calendrier &amp; Cartes :</em> calendrier annuel des journées concernées (repère <strong>i</strong>) et visionneuse grand format avec zoom centré sur chaque département.</li>
+          <li><em>Statistiques :</em> bilans en pourcentage à l'échelle de la carte, par phénomène et par département, graphique quotidien, tableau détaillé et exports CSV.</li>
+        </ul>
+      </li>
+      <li><strong>4. Recherche Bulletins :</strong> moteur de recherche plein texte dans l'ensemble des bulletins nationaux, zonaux et départementaux (2001–2026), filtrable par mots-clés, département, phénomène, niveau de risque et période.</li>
     </ul>
+    <p style="margin:8px 0 0 0; font-size:12px; color:#475569"><strong>Légende des chronogrammes :</strong> <span class="badge b1">Vert</span> <span class="badge b2">Jaune</span> <span class="badge b3">Orange</span> <span class="badge b4">Rouge</span> · <span class="badge b0">Gris</span> = avant l'heure de diffusion (hors validité) · <span class="badge b-1">Beige</span> = statut inconnu ou non diffusé (archives 2001–2022).</p>
+  </div>
+
+  <!-- SOUS-ONGLETS PAR GROUPE -->
+  <div id="subnav-g1" class="subnav">
+    <button class="active" onclick="showTab('tab-cal', this)">Calendrier &amp; Cartes</button>
+    <button onclick="showTab('tab-jour', this)">Synthèse d'une journée</button>
+    <button onclick="showTab('tab-evol', this)">Film d'une Vigilance</button>
+  </div>
+  <div id="subnav-g2" class="subnav" style="display:none">
+    <button class="active" onclick="showTab('tab-stats', this)">Période libre</button>
+    <button onclick="showTab('tab-pluri', this); chargerPluriannuel()">Pluriannuel &amp; Records (2001–2026)</button>
+  </div>
+  <div id="subnav-g3" class="subnav" style="display:none">
+    <button class="active" onclick="setInfraSubView('cal', this)">Calendrier &amp; Cartes</button>
+    <button onclick="setInfraSubView('stats', this)">Statistiques</button>
   </div>
 
   <!-- ONGLET 1 : CALENDRIER ANNUEL & EXPLORATEUR DE CARTES -->
@@ -2576,6 +2610,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <h3 style="margin-top:4px">
           <span>Chronogramme heure par heure — Jour J et Jour J+1 côte à côte (heure légale de Paris)</span>
           <span style="font-size:11px; font-weight:400; color:#475569">
+            <span class="badge b-1">Inconnu / non diffusé</span>
             <span class="badge b0">Avant diffusion (hors validité)</span>
             <span class="badge b1">Vert</span>
             <span class="badge b2">Jaune</span>
@@ -2633,7 +2668,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="grid-2">
       <div class="card">
-        <h3>Départements en vigilance (cliquer pour la chronologie horaire)</h3>
+        <h3>Départements en Vigilance (cliquer pour la chronologie horaire)</h3>
         <div id="j-deps"></div>
       </div>
       <div class="card">
@@ -2810,7 +2845,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="field"><label>Département</label><select id="y-dep"></select></div>
         <div class="field"><label>Phénomène</label><select id="y-phen"></select></div>
-        <button class="btn" onclick="chargerEvolution()">Analyser l'évolution</button>
+        <button class="btn" onclick="chargerEvolution()">Afficher le film</button>
+        <span style="font-size:11px; color:#64748b; align-self:center"><em>(Données horaires depuis nov. 2022)</em></span>
       </div>
     </div>
     <div id="y-output"></div>
@@ -2857,6 +2893,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div id="i-msg"></div>
 
+    <div id="i-sub-cal">
     <!-- CALENDRIER ANNUEL CIVIL INFRA-DEPARTEMENTAL (12 MOIS) -->
     <div class="card">
       <h3>
@@ -2897,11 +2934,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
 
+    </div><!-- /i-sub-cal -->
+
+    <div id="i-sub-stats" style="display:none">
     <div id="i-content" style="display:none">
       <div class="kpi-row" id="i-kpis"></div>
 
       <div class="card">
-        <h3>Bilan à l'échelle de la carte (journées avec au moins 1 département en infra-départemental / journées en vigilance)</h3>
+        <h3>Bilan à l'échelle de la carte (journées avec au moins 1 département en infra-départemental / journées en Vigilance)</h3>
         <table>
           <thead><tr><th>Niveau</th><th class="num">Jours avec Vigilance</th><th class="num">Jours avec Infra-départemental</th><th class="num">Taux (%)</th></tr></thead>
           <tbody id="i-carte-tbl"></tbody>
@@ -2910,7 +2950,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <div class="grid-2">
         <div class="card">
-          <h3>Synthèse par phénomène (% par rapport aux cas de vigilance)</h3>
+          <h3>Synthèse par phénomène (% par rapport aux cas de Vigilance)</h3>
           <table>
             <thead><tr><th>Phénomène</th><th>Type</th><th class="num">Infra Rouge (%)</th><th class="num">Infra Orange (%)</th><th class="num">Infra Jaune (%)</th><th class="num">Total (%)</th><th class="num">Anticipé J+1</th></tr></thead>
             <tbody id="i-phen-tbl"></tbody>
@@ -2923,7 +2963,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h3><span>Classement des départements (jours-phénomènes en infra-départemental et % par rapport aux vigilances du département)</span><select id="i-sort-dep" onchange="renderInfraDepTable()" style="font-size:12px; padding:3px 7px"><option value="sev">Tri : Sévérité (pire en premier)</option><option value="num">Tri : Numéro de dép. (01 → 2A/2B → 95)</option><option value="dir">Tri : Par DIR (IF, O, N, NE, CE, SE, SO)</option><option value="zds">Tri : Par Zone de Défense (ZDS)</option><option value="nom">Tri : Ordre alphabétique</option></select></h3>
+        <h3><span>Classement des départements (jours-phénomènes en infra-départemental et % par rapport aux Vigilances du département)</span><select id="i-sort-dep" onchange="renderInfraDepTable()" style="font-size:12px; padding:3px 7px"><option value="sev">Tri : Sévérité (pire en premier)</option><option value="num">Tri : Numéro de dép. (01 → 2A/2B → 95)</option><option value="dir">Tri : Par DIR (IF, O, N, NE, CE, SE, SO)</option><option value="zds">Tri : Par Zone de Défense (ZDS)</option><option value="nom">Tri : Ordre alphabétique</option></select></h3>
         <div class="scroll-x" style="max-height:340px">
           <table>
             <thead><tr><th class="num">Rang</th><th>Code</th><th>Département</th><th>DIR</th><th>ZDS</th><th class="num">Infra Rouge</th><th class="num">Infra Orange</th><th class="num">Infra Jaune</th><th class="num">Total Infra</th><th class="num">Total Vigi</th><th class="num">Taux Infra (%)</th><th class="num">Anticipé J+1</th></tr></thead>
@@ -2933,7 +2973,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h3>Détail des cas infra-départementaux détectés — RETEX &amp; Zoom sur les cartes (300 plus récents)</h3>
+        <h3>Détail des cas infra-départementaux détectés — Cartes &amp; Zooms (300 plus récents)</h3>
         <div class="scroll-x" style="max-height:420px">
           <table>
             <thead><tr><th>Date cible</th><th>Dép.</th><th>DIR</th><th>Phénomène</th><th>Type</th><th>Niveau Infra</th><th>Couleurs</th><th>Anticipé J+1</th><th>1ère diffusion (locale)</th><th>Carte &amp; Zoom</th></tr></thead>
@@ -2942,6 +2982,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
     </div>
+    </div><!-- /i-sub-stats -->
   </section>
   <!-- ONGLET 7 : RECORDS & PLURIANNUEL -->
   <section id="tab-pluri" class="tab">
@@ -3038,7 +3079,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <script>
-const COUL = {0: "Hors validité", 1: "Vert", 2: "Jaune", 3: "Orange", 4: "Rouge"};
+const COUL = {"-1": "Inconnu / non diffusé", 0: "Hors validité", 1: "Vert", 2: "Jaune", 3: "Orange", 4: "Rouge"};
 const V_COL = {0: "#e2e8f0", 1: "#31aa35", 2: "#fff600", 3: "#ffb82b", 4: "#cc0000"};
 const MOIS_NOMS = ["Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre"];
 let META = null;
@@ -3162,9 +3203,47 @@ function toggleGuide() { document.getElementById("guide-box").classList.toggle("
 
 function showTab(id, btn) {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-  document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
   document.getElementById(id).classList.add('active');
-  btn.classList.add('active');
+  if (btn && btn.parentElement && btn.parentElement.classList.contains('subnav')) {
+    btn.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+  }
+}
+
+function showGroup(groupId, navBtn) {
+  document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+  if (navBtn) navBtn.classList.add('active');
+  ['subnav-g1', 'subnav-g2', 'subnav-g3'].forEach(sid => {
+    const el = document.getElementById(sid);
+    if (el) el.style.display = (sid === 'subnav-' + groupId) ? 'flex' : 'none';
+  });
+  if (groupId === 'g1') {
+    const firstBtn = document.querySelector('#subnav-g1 button');
+    showTab('tab-cal', firstBtn);
+  } else if (groupId === 'g2') {
+    const firstBtn = document.querySelector('#subnav-g2 button');
+    showTab('tab-stats', firstBtn);
+  } else if (groupId === 'g3') {
+    showTab('tab-infra', null);
+    const firstBtn = document.querySelector('#subnav-g3 button');
+    setInfraSubView('cal', firstBtn);
+  } else if (groupId === 'g4') {
+    showTab('tab-search', null);
+  }
+}
+
+function setInfraSubView(view, btn) {
+  if (btn && btn.parentElement) {
+    btn.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+  }
+  const calDiv = document.getElementById('i-sub-cal');
+  const stDiv = document.getElementById('i-sub-stats');
+  if (calDiv) calDiv.style.display = (view === 'cal') ? 'block' : 'none';
+  if (stDiv) stDiv.style.display = (view === 'stats') ? 'block' : 'none';
+  if (view === 'stats' && document.getElementById('i-content').style.display === 'none') {
+    chargerInfra();
+  }
 }
 
 function fillSelect(el, options, includeAll=true, allLabel="Tous") {
@@ -3209,7 +3288,7 @@ function fillZoneSelect(el) {
 async function init() {
   const r = await fetch("/api/meta");
   META = await r.json();
-  document.getElementById("meta-info").textContent = `Base V6 : ${META.date_min} au ${META.date_max}`;
+  document.getElementById("meta-info").textContent = `Base Vigilance : ${META.date_min} au ${META.date_max}`;
 
   fillZoneSelect(document.getElementById("j-zone"));
   fillZoneSelect(document.getElementById("s-zone"));
@@ -3413,7 +3492,7 @@ function openInfraZoomSingle(item) {
 function openInfraZoom(ep) {
   ZM_EPISODE = ep;
   document.getElementById("zm-title").textContent =
-    `RETEX Infra-départemental — ${ep.domain_id} ${ep.domain_name} | ${ep.phen_nom} (${ep.date})`;
+    `Infra-départemental — ${ep.domain_id} ${ep.domain_name} | ${ep.phen_nom} (${ep.date})`;
   document.getElementById("zm-diffs").innerHTML =
     `<div style="font-size:12px; margin-bottom:4px; color:#475569"><strong>Diffusions avec infra-départemental (${ep.diffusions.length}) — cliquez pour visualiser chaque carte :</strong></div>` +
     ep.diffusions.map((df, i) => `
@@ -3659,7 +3738,7 @@ async function rechargerCarteDetail() {
       <div></div>
       <div class="chrono48-hdr-j">Jour J : ${data.date_j} (à partir de ${String(data.heure_debut_j).padStart(2,'0')}h)</div>
       <div class="chrono48-sep"></div>
-      <div class="chrono48-hdr-j1">Jour J+1 : ${data.date_j1} (00h à 23h)</div>
+      <div class="chrono48-hdr-j1">${data.is_hist ? "Jour J+1 : non diffusé avant V6" : "Jour J+1 : " + data.date_j1 + " (00h à 23h)"}</div>
     </div>`;
     ch += `<div class="chrono48-grid"><div style="font-weight:700;font-size:11px">Phénomène</div>` +
       Array.from({length:24}, (_, i) => `<div style="text-align:center;font-size:9px;color:#475569">${String(i).padStart(2,'0')}</div>`).join("") +
@@ -3669,13 +3748,16 @@ async function rechargerCarteDetail() {
 
     for (const pid of allKeys) {
       const pnom = META.phenomenes[pid] || pid;
-      const arrJ = data.chrono_j[pid] || Array(24).fill(0);
-      const arrJ1 = data.chrono_j1[pid] || Array(24).fill(1);
+      const arrJ = data.chrono_j[pid] || Array(24).fill(data.is_hist ? -1 : 0);
+      const arrJ1 = data.chrono_j1[pid] || Array(24).fill(data.is_hist ? -1 : 1);
       ch += `<div class="chrono48-grid"><div style="font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${pnom}">${pnom}</div>` +
         arrJ.map((c, h) => `<div class="chrono48-cell cell${c}" title="${pnom} · J ${String(h).padStart(2,'0')}h : ${COUL[c]}">${c > 1 ? COUL[c][0] : ''}</div>`).join("") +
         `<div class="chrono48-sep"></div>` +
         arrJ1.map((c, h) => `<div class="chrono48-cell cell${c}" title="${pnom} · J+1 ${String(h).padStart(2,'0')}h : ${COUL[c]}">${c > 1 ? COUL[c][0] : ''}</div>`).join("") +
         `</div>`;
+    }
+    if (data.is_hist) {
+      ch += `<div style="margin-top:6px; font-size:11px; color:#7c6a4d"><em>Archive 2001–2022 : les cases beiges indiquent un statut non diffusé ou non reconstitué (seules les vigilances Orange/Rouge attestées par les bulletins XML/cartes sont colorées ; l'échéance J+1 n'existait pas).</em></div>`;
     }
     if (data.hors_periode && data.hors_periode.length) {
       ch += `<div style="margin-top:6px; font-size:11px; color:#64748b"><em>Phénomène(s) hors période sur cette carte (non affichés) : ${data.hors_periode.join(", ")}.</em></div>`;
@@ -3803,7 +3885,7 @@ async function chargerJour() {
 
   const depDiv = document.getElementById("j-deps");
   if (!data.departements.length) {
-    depDiv.innerHTML = "<p style='color:#64748b'>Aucun département en vigilance pour ces critères.</p>";
+    depDiv.innerHTML = "<p style='color:#64748b'>Aucun département en Vigilance pour ces critères.</p>";
   } else {
     depDiv.innerHTML = data.departements.map(d =>
       `<span class="dep-chip cell${d.color_id}" onclick="chargerChrono('${date}','${d.domain_id}','${(d.domain_name||'').replace(/'/g,"\\'")}')">${d.domain_id} ${d.domain_name || ''}</span>`
