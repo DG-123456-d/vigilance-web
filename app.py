@@ -5,6 +5,7 @@ import json
 import sqlite3
 import threading
 import os
+import re
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -44,7 +45,7 @@ def download_db_if_missing(filename: str, dest: Path):
         print(f"[OK] {filename} déjà présent ({dest.stat().st_size / (1024*1024):.1f} Mo)")
         return
     url = f"https://huggingface.co/datasets/{HF_DATASET_REPO}/resolve/main/{filename}"
-    print(f"[DL] Téléchargement de {filename} depuis {url} ...")
+    print(f"[DL] Téléchargement de {filename} depuis {url} ...", flush=True)
     tmp = dest.with_suffix(".db.tmp")
     req = urllib.request.Request(url, headers={"User-Agent": "VigilanceWeb/1.0"})
     with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as out:
@@ -54,7 +55,7 @@ def download_db_if_missing(filename: str, dest: Path):
                 break
             out.write(chunk)
     tmp.replace(dest)
-    print(f"[OK] {filename} téléchargé ({dest.stat().st_size / (1024*1024):.1f} Mo)")
+    print(f"[OK] {filename} téléchargé ({dest.stat().st_size / (1024*1024):.1f} Mo)", flush=True)
 
 # Paramètres de grille PDF identiques à 05_analyser_infra.py
 PDF_SCALE = 3.0
@@ -1433,8 +1434,11 @@ def api_search(q: str, dep: str, phen: str, risk: str, bloc: str, start_date: st
             JOIN bulletins_liens b ON b.text_hash = t.text_hash
             LEFT JOIN domaines d ON d.domain_id = b.domain_id
         """
-        where.append("textes_fts MATCH ?")
-        params.append(q.strip())
+        terms = [t for t in re.findall(r"[\w]+", q.strip(), flags=re.UNICODE) if len(t) > 0]
+        if terms:
+            fts_q = " AND ".join(f'"{t}"*' for t in terms)
+            where.append("textes_fts MATCH ?")
+            params.append(fts_q)
     else:
         sql_base = """
             SELECT b.product_datetime, b.domain_id, d.domain_name, b.bloc_id, b.type_group,
@@ -1505,8 +1509,11 @@ def api_search(q: str, dep: str, phen: str, risk: str, bloc: str, start_date: st
                         FROM bulletins_fts f
                         JOIN bulletins_xml b ON b.id = f.rowid
                     """
-                    h_where.append("bulletins_fts MATCH ?")
-                    h_params.append(q.strip())
+                    h_terms = [t for t in re.findall(r"[\w]+", q.strip(), flags=re.UNICODE) if len(t) > 0]
+                    if h_terms:
+                        h_fts_q = " AND ".join(f'"{t}"*' for t in h_terms)
+                        h_where.append("bulletins_fts MATCH ?")
+                        h_params.append(h_fts_q)
                 else:
                     h_sql = """
                         SELECT ts, emetteur, xml_name, phen_norm, deps_alerte, deps_rouge, texte_complet
@@ -1962,7 +1969,7 @@ def api_infra(start_date: str, end_date: str, phen: str, type_infra: str, min_le
 
 
 
-def api_infra_calendrier(year: int, phen: str, type_infra: str, min_level: int, zone: str):
+def api_infra_calendrier(year: int, phen: str, type_infra: str, min_level: int, zone: str, dep: str = "ALL"):
     conn = get_db()
     bounds = conn.execute("SELECT MIN(date_locale), MAX(date_locale) FROM vigilance_journaliere_max").fetchone()
     d_min = bounds[0] or "2022-11-28"
@@ -3558,7 +3565,7 @@ async function rechargerCarteDetail() {
     pdfBox.innerHTML = `<iframe class="pdf-frame" src="${data.pdf_url}#view=FitH"></iframe>`;
   } else {
     pdfLink.style.display = "none";
-    pdfBox.innerHTML = "<p style='color:#64748b'>Carte PDF non trouvée localement pour cette diffusion.</p>";
+    pdfBox.innerHTML = "<p style='color:#64748b'>Carte PDF non incluse sur l'hébergement web (bases SQLite 2001–2026 actives : chronogrammes, synthèses, bilans et bulletins consultables ci-dessus).</p>";
   }
 
   // 5. SYNTHESE DEPARTEMENTS
